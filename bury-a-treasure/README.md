@@ -51,9 +51,13 @@ rojo build -o BuryATreasure.rbxlx
 | `src/shared/Net.luau` | Список сетевых событий. |
 | `src/server/GameServer.luau` | Вся серверная логика. Тайники хранятся только в памяти сервера. |
 | `src/server/World.luau` | Строит остров из блоков, если в Workspace нет модели `Island`. |
+| `assets/Island.rbxmx` | Тот же остров, сохранённый в файл, чтобы его было видно в редакторе Studio. |
+| `scripts/build_island.luau` | Пересобирает `assets/Island.rbxmx` кодом из `World.luau`. |
 | `src/client/init.client.luau` | Интерфейс и всё, что рисуется в мире. |
 
-Когда художник соберёт настоящий остров, его модель нужно назвать `Island` — тогда код перестанет строить блоки. Границы пляжа и причала задаются в `Config.luau`.
+Границы пляжа и причала задаются в `Config.luau`. После их изменения выполните `lune run scripts/build_island`, чтобы обновить остров в файле.
+
+Когда художник соберёт настоящий остров, его модель нужно назвать `Island` и сохранить вместо `assets/Island.rbxmx` — код перестанет строить блоки.
 
 ## Проверки
 
@@ -61,7 +65,8 @@ rojo build -o BuryATreasure.rbxlx
 lune run tests/run              # правила: сетка, шансы, доход, таблицы баланса
 lune run tests/server_sim       # серверная логика на поддельных игроках
 lune run tests/instances_smoke  # остров и клиент: имена свойств, типы, Enum
-stylua --check src tests        # форматирование
+rojo build -o BuryATreasure.rbxlx && lune run tests/place_check BuryATreasure.rbxlx  # собранный файл места
+stylua --check src tests scripts  # форматирование
 ```
 
 Эти проверки идут без Studio и ловят ошибки в правилах и опечатки в свойствах. Они не заменяют плейтест: как игра выглядит, ощущается и работает на телефоне, видно только в Studio.

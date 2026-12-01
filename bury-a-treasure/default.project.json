@@ -2,6 +2,12 @@
   "name": "BuryATreasure",
   "tree": {
     "$className": "DataModel",
+    "Workspace": {
+      "$className": "Workspace",
+      "Island": {
+        "$path": "assets/Island.rbxmx"
+      }
+    },
     "ReplicatedStorage": {
       "Shared": {
         "$path": "src/shared"

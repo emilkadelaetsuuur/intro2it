@@ -26,7 +26,7 @@ local function sign(text: string, position: Vector3, parent: Instance)
 	local board = part({
 		Name = "Sign",
 		Size = Vector3.new(10, 5, 0.6),
-		Position = position,
+		CFrame = CFrame.new(position),
 		Color = Color3.fromRGB(120, 82, 48),
 		Material = Enum.Material.Wood,
 	}, parent)
@@ -67,7 +67,7 @@ function World.build()
 	part({
 		Name = "Sand",
 		Size = Vector3.new(sandSizeX, 10, sandSizeZ),
-		Position = Vector3.new((dig.minX + dig.maxX) / 2, Config.GROUND_Y - 5, (dig.minZ + dig.maxZ) / 2),
+		CFrame = CFrame.new((dig.minX + dig.maxX) / 2, Config.GROUND_Y - 5, (dig.minZ + dig.maxZ) / 2),
 		Color = Color3.fromRGB(237, 214, 160),
 		Material = Enum.Material.Sand,
 	}, island)
@@ -76,7 +76,7 @@ function World.build()
 	part({
 		Name = "Water",
 		Size = Vector3.new(2048, 2, 2048),
-		Position = Vector3.new(0, Config.GROUND_Y - 4, 0),
+		CFrame = CFrame.new(0, Config.GROUND_Y - 4, 0),
 		Color = Color3.fromRGB(52, 152, 219),
 		Material = Enum.Material.SmoothPlastic,
 		Transparency = 0.15,
@@ -88,7 +88,7 @@ function World.build()
 	part({
 		Name = "Dock",
 		Size = Vector3.new(dock.maxX - dock.minX, 0.4, dock.maxZ - dock.minZ),
-		Position = Vector3.new(dockCenterX, Config.GROUND_Y + 0.2, dockCenterZ),
+		CFrame = CFrame.new(dockCenterX, Config.GROUND_Y + 0.2, dockCenterZ),
 		Color = Color3.fromRGB(150, 104, 62),
 		Material = Enum.Material.WoodPlanks,
 	}, island)
@@ -98,7 +98,7 @@ function World.build()
 		part({
 			Name = "Pile",
 			Size = Vector3.new(2, 8, 2),
-			Position = Vector3.new(x, Config.GROUND_Y - 4, dock.minZ + 2),
+			CFrame = CFrame.new(x, Config.GROUND_Y - 4, dock.minZ + 2),
 			Color = Color3.fromRGB(110, 76, 44),
 			Material = Enum.Material.Wood,
 		}, island)
@@ -109,7 +109,7 @@ function World.build()
 	spawnPad.Anchored = true
 	spawnPad.Neutral = true
 	spawnPad.Size = Vector3.new(10, 0.4, 10)
-	spawnPad.Position = Vector3.new(dockCenterX, Config.GROUND_Y + 0.6, dock.minZ + 12)
+	spawnPad.CFrame = CFrame.new(dockCenterX, Config.GROUND_Y + 0.6, dock.minZ + 12)
 	spawnPad.Color = Color3.fromRGB(190, 140, 90)
 	spawnPad.Material = Enum.Material.WoodPlanks
 	spawnPad.TopSurface = Enum.SurfaceType.Smooth

@@ -277,12 +277,12 @@ if island then
 	)
 
 	if sand and dock and spawnPad then
-		local sandTop = sand.Position.Y + sand.Size.Y / 2
+		local sandTop = sand.CFrame.Position.Y + sand.Size.Y / 2
 		check("верх песка на высоте GROUND_Y", math.abs(sandTop - Config.GROUND_Y) < 1e-6)
 
 		local dig = Config.DIG_AREA
-		local sandMinX, sandMaxX = sand.Position.X - sand.Size.X / 2, sand.Position.X + sand.Size.X / 2
-		local sandMinZ, sandMaxZ = sand.Position.Z - sand.Size.Z / 2, sand.Position.Z + sand.Size.Z / 2
+		local sandMinX, sandMaxX = sand.CFrame.Position.X - sand.Size.X / 2, sand.CFrame.Position.X + sand.Size.X / 2
+		local sandMinZ, sandMaxZ = sand.CFrame.Position.Z - sand.Size.Z / 2, sand.CFrame.Position.Z + sand.Size.Z / 2
 		check(
 			"вся зона копания лежит на песке",
 			sandMinX <= dig.minX and sandMaxX >= dig.maxX and sandMinZ <= dig.minZ and sandMaxZ >= dig.maxZ
@@ -290,11 +290,11 @@ if island then
 
 		check(
 			"точка появления внутри зоны причала",
-			Grid.inRect(spawnPad.Position.X, spawnPad.Position.Z, Config.DOCK_AREA)
+			Grid.inRect(spawnPad.CFrame.Position.X, spawnPad.CFrame.Position.Z, Config.DOCK_AREA)
 		)
 		check(
 			"точка появления не в зоне копания",
-			not Grid.inRect(spawnPad.Position.X, spawnPad.Position.Z, Config.DIG_AREA)
+			not Grid.inRect(spawnPad.CFrame.Position.X, spawnPad.CFrame.Position.Z, Config.DIG_AREA)
 		)
 
 		local area = Config.DOCK_AREA
@@ -302,8 +302,8 @@ if island then
 			"причал совпадает с зоной причала из Config",
 			math.abs(dock.Size.X - (area.maxX - area.minX)) < 1e-6
 				and math.abs(dock.Size.Z - (area.maxZ - area.minZ)) < 1e-6
-				and math.abs(dock.Position.X - (area.minX + area.maxX) / 2) < 1e-6
-				and math.abs(dock.Position.Z - (area.minZ + area.maxZ) / 2) < 1e-6
+				and math.abs(dock.CFrame.Position.X - (area.minX + area.maxX) / 2) < 1e-6
+				and math.abs(dock.CFrame.Position.Z - (area.minZ + area.maxZ) / 2) < 1e-6
 		)
 
 		local anchored = true

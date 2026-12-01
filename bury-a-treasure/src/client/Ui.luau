@@ -161,6 +161,7 @@ local holdFrame, holdList, holdTitle, holdToggle, trapButton, decoyButton
 local digButton, detectButton, detectDots
 local shopFrame
 local shopRows = {}
+local hintLabel
 
 local function buildTop()
 	-- Монеты
@@ -300,6 +301,20 @@ local function buildTop()
 			HorizontalAlignment = Enum.HorizontalAlignment.Center,
 		}),
 	})
+
+	hintLabel = label({
+		Name = "Hint",
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -24),
+		Size = UDim2.fromOffset(560, 40),
+		BackgroundTransparency = 0.25,
+		BackgroundColor3 = DARK,
+		Font = TITLE_FONT,
+		TextColor3 = GOLD,
+		Visible = false,
+		Parent = root,
+	})
+	corner(10).Parent = hintLabel
 
 	toastLabel = label({
 		Name = "Toast",
@@ -492,6 +507,11 @@ local function buildButtons()
 			end
 		end
 	end)
+	digButton.InputEnded:Connect(function(input)
+		if handlers.onDigEnd then
+			handlers.onDigEnd(input)
+		end
+	end)
 	detectButton.Activated:Connect(function()
 		if handlers.onDetect then
 			handlers.onDetect()
@@ -658,6 +678,9 @@ function Ui.setHoldOpen(open: boolean)
 	trapButton.Visible = open
 	decoyButton.Visible = open
 	holdToggle.Text = if open then "–" else "+"
+	if state then
+		Ui.render(state)
+	end
 end
 
 ---------------------------------------------------------------------------
@@ -814,6 +837,17 @@ function Ui.render(newState)
 			Parent = holdList,
 		})
 	end
+
+	-- Подсказки первых минут.
+	local stats = state.stats or {}
+	local hint = nil
+	if (stats.Found or 0) == 0 then
+		hint = "Walk to the beach and dig! (hold DIG)"
+	elseif (stats.Buried or 0) == 0 and #state.hold > 0 then
+		hint = if holdOpen then "Press BURY to hide your chest in the sand" else "Open HOLD (+) and press BURY"
+	end
+	hintLabel.Text = hint or ""
+	hintLabel.Visible = hint ~= nil
 
 	if state.carrying then
 		chaseInfo = { role = "thief", untilT = state.carrying.untilT, name = itemName(state.carrying.item) }

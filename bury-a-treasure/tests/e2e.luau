@@ -493,6 +493,7 @@ stubEvent("RunService", "Heartbeat")
 stubEvent("RunService", "RenderStepped")
 stubEvent("GuiButton", "Activated")
 stubEvent("GuiObject", "InputBegan")
+stubEvent("GuiObject", "InputEnded")
 stubEvent("UserInputService", "InputBegan")
 stubEvent("UserInputService", "InputEnded")
 stubEvent("ProximityPromptService", "PromptTriggered")
@@ -790,6 +791,14 @@ check("монет 0", hud(alice).Coins.Amount.Text == "0")
 check("лопата в руке на сервере", alice.serverPlayer.Character:FindFirstChild("Shovel") ~= nil)
 check("лопата у клиента", alice.character:FindFirstChild("Shovel") ~= nil)
 check("таблица лидеров", alice.serverPlayer:FindFirstChild("leaderstats") ~= nil)
+check(
+	"подсказка новичку",
+	hud(alice).Hint.Visible == true and string.find(hud(alice).Hint.Text, "dig") ~= nil
+)
+check(
+	"крест «копай здесь»",
+	alice.dm:GetService("Workspace").ClientFx:FindFirstChild("DigHereMark") ~= nil
+)
 check("отлив показан", string.find(hud(alice).Tide:FindFirstChildOfClass("TextLabel").Text, "tide") ~= nil)
 
 ---------------------------------------------------------------------------
@@ -807,6 +816,11 @@ check("взмах лопатой", alice.character.Shovel:FindFirstChild("toolan
 check("ямы роются в ландшафте клиента", alice.terrainCalls > 0)
 run(6)
 check("карточка исчезла", hud(alice).Found.Visible == false)
+check(
+	"крест убран после первой находки",
+	alice.dm:GetService("Workspace").ClientFx:FindFirstChild("DigHereMark") == nil
+)
+check("подсказка: закопать", string.find(hud(alice).Hint.Text, "BURY") ~= nil)
 local firstItem = logic.players[1].data.Items[1]
 local firstName = requireIn(alice, alice.dm:GetService("ReplicatedStorage").Shared.Loot).displayName(
 	firstItem,
@@ -822,6 +836,20 @@ for _, child in hud(alice).Hold:GetDescendants() do
 end
 check("сундук в списке трюма: " .. firstName, nameFound)
 check("эффекты почищены", #alice.dm:GetService("Workspace").ClientFx:GetChildren() <= 3)
+
+-- Палец отпущен, но событие отпускания потерялось: копание всё равно останавливается.
+moveTo(alice, -60, 10)
+local lostTouch = { UserInputType = Enum.UserInputType.Touch, KeyCode = Enum.KeyCode.Space }
+signalOf(hud(alice).Dig, "InputBegan"):Fire(lostTouch)
+run(0.5)
+lostTouch.UserInputState = Enum.UserInputState.End
+run(0.2)
+sentBefore = alice.sent.Dig or 0
+run(1)
+check(
+	"потерянное отпускание не оставляет лопату махать",
+	(alice.sent.Dig or 0) == sentBefore
+)
 
 -- Клавиша E.
 moveTo(alice, 20, 20)
@@ -847,6 +875,7 @@ check("кнопка BURY есть", #buryButtons >= 1)
 click(buryButtons[1])
 run(2.2)
 check("тайник на сервере", select(1, logic:countStashes(logic.players[1])) == 1)
+check("подсказки закончились", hud(alice).Hint.Visible == false)
 check(
 	"метка своего тайника у клиента",
 	#alice.dm:GetService("Workspace").ClientFx.MyStashes:GetChildren() == 1

@@ -700,6 +700,48 @@ local function updateTide(t: number)
 end
 
 ---------------------------------------------------------------------------
+-- Крест "копай здесь" для новичка
+---------------------------------------------------------------------------
+
+local startMark = nil
+
+function Fx.startMark(show: boolean)
+	if show and not startMark then
+		local x, z = 0, Config.DIG_AREA.minZ + 8
+		local model = Instance.new("Model")
+		model.Name = "DigHereMark"
+		for _, angle in { 45, -45 } do
+			fxPart({
+				Name = "Stroke",
+				Size = Vector3.new(0.3, 0.9, 5),
+				CFrame = CFrame.new(x, GROUND + 0.2, z) * CFrame.Angles(0, math.rad(angle), 0),
+				Color = Color3.fromRGB(230, 50, 40),
+				Material = Enum.Material.Neon,
+				Transparency = 0.1,
+				Parent = model,
+			})
+		end
+		model.Parent = folder
+		startMark = model
+		animate(function(elapsed)
+			if model.Parent == nil then
+				return true
+			end
+			local glow = 0.1 + 0.4 * (0.5 + 0.5 * math.sin(elapsed * 4))
+			for _, child in model:GetChildren() do
+				if child:IsA("BasePart") then
+					child.Transparency = glow
+				end
+			end
+			return false
+		end)
+	elseif not show and startMark then
+		startMark:Destroy()
+		startMark = nil
+	end
+end
+
+---------------------------------------------------------------------------
 -- Каждый кадр
 ---------------------------------------------------------------------------
 

@@ -133,6 +133,11 @@ Ui.init({
 	onDigStart = function(input: InputObject)
 		startDigging(if input.UserInputType == Enum.UserInputType.Touch then input else nil)
 	end,
+	onDigEnd = function(input: InputObject)
+		if holdTouch == nil or input == holdTouch then
+			stopDigging()
+		end
+	end,
 	onDetect = detect,
 	onBury = function(itemId: string, withTrap: boolean)
 		Net.Bury:FireServer(itemId, withTrap)
@@ -168,6 +173,7 @@ Net.State.OnClientEvent:Connect(function(state)
 	Ui.render(state)
 	Ui.detect(state.charges, state.nextRefill)
 	Fx.stashMarkers(state.stashes, state.rebirthMult)
+	Fx.startMark(state.stats ~= nil and state.stats.Found == 0)
 end)
 
 Net.Coins.OnClientEvent:Connect(function(coins: number, rate: number)
@@ -287,6 +293,10 @@ end)
 
 local uiTimer = 0
 RunService.RenderStepped:Connect(function(dt)
+	-- Подстраховка: палец отпущен, а событие отпускания не пришло.
+	if holdTouch and holdTouch.UserInputState == Enum.UserInputState.End then
+		stopDigging()
+	end
 	if holding and os.clock() - lastSwing >= Config.SWING_COOLDOWN + 0.02 then
 		lastSwing = os.clock()
 		swing()

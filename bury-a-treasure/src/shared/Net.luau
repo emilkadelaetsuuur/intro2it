@@ -7,38 +7,55 @@ local Net = {}
 
 local FOLDER_NAME = "Remotes"
 
--- Клиент -> сервер
-local CLIENT_TO_SERVER = {
-	"Ready", -- клиент загрузился и просит своё состояние и текущие ямы
-	"Dig", -- "копаю там, где стою" (без аргументов: позицию берёт сервер)
-	"Bury", -- (itemId) закопать сундук там, где стою
-	"Sell", -- (itemId) продать сундук скупщику (только на причале)
-	"BuyShovel", -- купить следующую лопату (только на причале)
+-- Клиент -> сервер. Позицию игрока клиент не передаёт: её берёт сервер.
+Net.CLIENT_TO_SERVER = {
+	"Ready", -- клиент загрузился
+	"Dig", -- удар лопатой там, где стою
+	"Bury", -- (itemId, withTrap) закопать сундук там, где стою
+	"Decoy", -- закопать приманку
+	"Sell", -- (itemId) продать сундук (только на причале)
+	"SellJunk", -- продать все простые обычные и необычные
+	"Buy", -- ("shovel" | "trap" | "decoy")
+	"Rebirth",
+	"UseDetector",
 }
 
--- Сервер -> клиент
-local SERVER_TO_CLIENT = {
+-- Сервер -> клиент.
+Net.SERVER_TO_CLIENT = {
 	"State", -- полный снимок состояния игрока
-	"Coins", -- только число монет (раз в секунду)
-	"HoleUpdate", -- (cx, cz, state, a, b) яма/холмик в клетке
-	"Hit", -- (cx, cz) удар лопатой: всплеск песка
-	"ChestFound", -- (chestId, stolen) игрок получил сундук
-	"RarityFlash", -- (cx, cz, rarityId) вспышка цвета редкости, видят все
-	"BuryStart", -- (userId, cx, cz, rarityId, duration) кто-то закапывает сундук
-	"Toast", -- (text) короткое сообщение
-	"Alarm", -- (cx, cz, chestId) рядом с вашим тайником копают
+	"Coins", -- (coins, incomePerSecond)
+	"Hole", -- (cx, cz, state, a, b) яма или холмик в клетке
+	"Holes", -- (list) все ямы для только что вошедшего
+	"Hit", -- (cx, cz, userId) удар лопатой
+	"Found", -- (item, isNew, cx, cz) игрок нашёл сундук
+	"Reveal", -- (cx, cz, chestId, variantId, userId) кто-то рядом нашёл сундук
+	"Pile", -- (amount, cx, cz) кучка монет
+	"BuryStart", -- (userId, cx, cz, chestId, variantId, duration)
+	"BuryCancel", -- (userId, cx, cz)
+	"Toast", -- (text, kind) личное сообщение
+	"Feed", -- (text, rarityId) объявление для всех
+	"Alarm", -- (cx, cz, label, diggerName) рядом с вашим тайником копают
+	"Trap", -- (cx, cz, victimUserId) сработала ловушка
+	"ChaseStart", -- (thiefId, ownerId, item, untilT)
+	"ChaseEnd", -- (thiefId, ownerId, result, item)
+	"Detect", -- (level, charges, nextRefill)
+	"Sold", -- (coins, count)
+	"Bought", -- (what, label)
+	"Reborn", -- (rebirths, multiplier)
+	"Offline", -- (coins, seconds)
 }
 
 local function allNames(): { string }
 	local names = {}
-	for _, name in CLIENT_TO_SERVER do
+	for _, name in Net.CLIENT_TO_SERVER do
 		table.insert(names, name)
 	end
-	for _, name in SERVER_TO_CLIENT do
+	for _, name in Net.SERVER_TO_CLIENT do
 		table.insert(names, name)
 	end
 	return names
 end
+Net.allNames = allNames
 
 -- Только на сервере: создаёт RemoteEvent-ы.
 function Net.setup()

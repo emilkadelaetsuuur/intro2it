@@ -4,6 +4,9 @@
 
 export type Rarity = { id: string, name: string, color: { number }, chance: number }
 export type Chest = { id: string, name: string, rarity: string, income: number }
+export type Variant = { id: string, name: string, mult: number, chance: number }
+export type Mutation = { id: string, name: string, mult: number }
+export type Item = { Id: string, Chest: string, Var: string?, Mut: string? }
 
 local Loot = {}
 
@@ -43,16 +46,6 @@ function Loot.pickChest(chests: { Chest }, rarities: { Rarity }, rarityId: strin
 		end
 	end
 
-	local function ofRarity(id: string): { Chest }
-		local list = {}
-		for _, chest in chests do
-			if chest.rarity == id then
-				table.insert(list, chest)
-			end
-		end
-		return list
-	end
-
 	local order = {}
 	for i = index, 1, -1 do
 		table.insert(order, i)
@@ -62,16 +55,81 @@ function Loot.pickChest(chests: { Chest }, rarities: { Rarity }, rarityId: strin
 	end
 
 	for _, i in order do
-		local list = ofRarity(rarities[i].id)
-		if #list > 0 then
-			local pick = math.floor(r * #list) + 1
-			if pick > #list then
-				pick = #list
+		local list = {}
+		for _, chest in chests do
+			if chest.rarity == rarities[i].id then
+				table.insert(list, chest)
 			end
+		end
+		if #list > 0 then
+			local pick = math.min(math.floor(r * #list) + 1, #list)
 			return list[pick]
 		end
 	end
 	error("Loot.pickChest: список сундуков пуст")
+end
+
+-- Вариант (или nil). Шансы вариантов независимы от редкости и складываются
+-- от самого редкого к самому частому, чтобы при r = 0 выпал самый редкий.
+function Loot.rollVariant(variants: { Variant }, r: number): Variant?
+	local sorted = table.clone(variants)
+	table.sort(sorted, function(a, b)
+		return a.chance < b.chance
+	end)
+	local acc = 0
+	for _, variant in sorted do
+		acc += variant.chance
+		if r < acc then
+			return variant
+		end
+	end
+	return nil
+end
+
+local function findById<T>(list: { T }, id: string?): T?
+	if id == nil then
+		return nil
+	end
+	for _, entry in list do
+		if (entry :: any).id == id then
+			return entry
+		end
+	end
+	return nil
+end
+Loot.findById = findById
+
+-- Базовый доход предмета в секунду с учётом варианта и мутации (без выдержки).
+function Loot.itemIncome(item: Item, chests: { Chest }, variants: { Variant }, mutations: { Mutation }): number
+	local chest = findById(chests, item.Chest)
+	if not chest then
+		return 0
+	end
+	local income = chest.income
+	local variant = findById(variants, item.Var)
+	if variant then
+		income *= variant.mult
+	end
+	local mutation = findById(mutations, item.Mut)
+	if mutation then
+		income *= mutation.mult
+	end
+	return income
+end
+
+-- "Gilded Rusty Tin", "Tide-Soaked Pearl Case" и т. п.
+function Loot.displayName(item: Item, chests: { Chest }, variants: { Variant }, mutations: { Mutation }): string
+	local chest = findById(chests, item.Chest)
+	local name = if chest then chest.name else "Chest"
+	local variant = findById(variants, item.Var)
+	if variant then
+		name = variant.name .. " " .. name
+	end
+	local mutation = findById(mutations, item.Mut)
+	if mutation then
+		name = mutation.name .. " " .. name
+	end
+	return name
 end
 
 -- Множитель выдержки: от 1 до maxMult за fullTime секунд в земле.
@@ -85,14 +143,14 @@ function Loot.agingMultiplier(elapsed: number, fullTime: number, maxMult: number
 	return 1 + (maxMult - 1) * (elapsed / fullTime)
 end
 
--- Доход тайника за одну секунду, целое число монет.
-function Loot.incomePerSecond(income: number, agingMult: number): number
-	return math.floor(income * agingMult + 0.5)
+-- Множитель перерождений.
+function Loot.rebirthMultiplier(rebirths: number, bonus: number): number
+	return 1 + rebirths * bonus
 end
 
 -- Цена продажи сундука скупщику.
 function Loot.sellPrice(income: number, seconds: number): number
-	return income * seconds
+	return math.floor(income * seconds + 0.5)
 end
 
 -- Урон одного удара лопатой.

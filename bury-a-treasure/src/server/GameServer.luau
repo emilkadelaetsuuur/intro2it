@@ -1,623 +1,501 @@
--- Серверная логика серой коробки: копание, сундуки, закапывание, доход, кража,
--- лавка. Сервер решает всё; клиент только просит и рисует.
---
--- Главное правило: тайники существуют ТОЛЬКО в таблице `stashes` в памяти сервера.
--- Для них не создаётся ни одного объекта в Workspace или ReplicatedStorage, иначе
--- читер увидит их у себя на клиенте. Владелец получает координаты своих тайников
--- личным сообщением (событие State).
---
--- Данные пока живут в памяти и пропадают при выходе. Сохранение через ProfileStore —
--- следующий шаг плана (шаг 5).
+-- Связка правил игры (Logic) с Roblox: игроки, персонажи, сетевые события,
+-- сохранение, лопата в руке, сундук над головой вора, сундуки на виду при отливе.
+-- Правила здесь не принимаются — только передаются в Logic и обратно.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Config = require(Shared:WaitForChild("Config"))
 local Grid = require(Shared:WaitForChild("Grid"))
 local Loot = require(Shared:WaitForChild("Loot"))
+local Tide = require(Shared:WaitForChild("Tide"))
 local NetModule = require(Shared:WaitForChild("Net"))
+local ChestModels = require(Shared:WaitForChild("ChestModels"))
+
+local Logic = require(script.Parent:WaitForChild("Logic"))
+local Shovel = require(script.Parent:WaitForChild("Shovel"))
+local DataService = require(script.Parent:WaitForChild("DataService"))
 
 local GameServer = {}
 
-type Item = { id: string, chestId: string }
-
-type Stash = {
-	key: string,
-	cx: number,
-	cz: number,
-	ownerId: number,
-	item: Item,
-	buriedAt: number,
-	hp: number,
-	lastAlarm: number,
-}
-
-type Cell = {
-	cx: number,
-	cz: number,
-	state: string, -- "digging" | "open" | "mound"
-	hp: number,
-	resetAt: number, -- для "digging": когда недокопанная яма зарастёт
-	openUntil: number, -- для "open": когда яма станет холмиком
-	moundUntil: number, -- для "open" и "mound": когда холмик исчезнет
-}
-
-type PlayerState = {
-	coins: number,
-	shovel: number, -- номер лопаты в Config.SHOVELS
-	digPower: number,
-	hold: { Item },
-	stashKeys: { [string]: boolean },
-	missStreak: number,
-	lastSwing: number,
-	busyUntil: number,
-	tokens: number,
-	tokenTime: number,
-	ready: boolean,
-}
+local DEFAULT_WALK_SPEED = 16
+local TICK_INTERVAL = 0.2
+local DIG_REACH = 3 -- лопата копает землю перед персонажем, а не под ним
 
 local Net
+local logic
 local rng = Random.new()
 
-local states: { [Player]: PlayerState } = {}
-local stashes: { [string]: Stash } = {}
-local cells: { [string]: Cell } = {}
-
-local chestById = {}
-for _, chest in Config.CHESTS do
-	chestById[chest.id] = chest
-end
-
-local TOKEN_MAX = 12
-local TOKEN_REFILL_PER_SECOND = 8
-local SWING_TOLERANCE = 0.08 -- запас на сетевую задержку между ударами
-local MAX_ITEM_ID_LENGTH = 64
+local joined: { [Player]: boolean } = {}
+local ready: { [Player]: boolean } = {}
+local initialized: { [Player]: boolean } = {}
+local pending: { [Player]: { any } } = {} -- личные события до загрузки клиента
+local carryModels: { [number]: Model } = {}
+local exposedModels: { [string]: Model } = {}
+local exposedFolder: Folder
 
 local function now(): number
 	return Workspace:GetServerTimeNow()
 end
 
--- Ограничитель частоты запросов ("ведро токенов").
-local function takeToken(st: PlayerState): boolean
-	local t = now()
-	st.tokens = math.min(TOKEN_MAX, st.tokens + (t - st.tokenTime) * TOKEN_REFILL_PER_SECOND)
-	st.tokenTime = t
-	if st.tokens < 1 then
-		return false
-	end
-	st.tokens -= 1
-	return true
-end
-
--- Позиция живого персонажа по горизонтали. Берётся на сервере, клиенту не доверяем.
-local function getCharacterXZ(player: Player): (number?, number?)
+local function rootOf(player: Player): BasePart?
 	local character = player.Character
 	if not character then
-		return nil, nil
+		return nil
 	end
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return nil
+	end
 	local root = character:FindFirstChild("HumanoidRootPart")
-	if not humanoid or humanoid.Health <= 0 or not root or not root:IsA("BasePart") then
+	if root and root:IsA("BasePart") then
+		return root
+	end
+	return nil
+end
+
+-- Позиция берётся на сервере: клиенту в этом не доверяем.
+local function positionOf(userId: number): (number?, number?)
+	local player = Players:GetPlayerByUserId(userId)
+	local root = player and rootOf(player)
+	if not root then
 		return nil, nil
 	end
-	local position = root.Position
-	if not Grid.isFinite(position.X) or not Grid.isFinite(position.Z) then
+	local p = root.Position
+	return p.X, p.Z
+end
+
+-- Точка перед персонажем: туда бьёт лопата и туда же закапывается сундук.
+local function digPointOf(player: Player): (number?, number?)
+	local root = rootOf(player)
+	if not root then
 		return nil, nil
 	end
-	return position.X, position.Z
-end
-
-local function toast(player: Player, text: string)
-	Net.Toast:FireClient(player, text)
-end
-
-local function countStashes(st: PlayerState): number
-	local n = 0
-	for _ in st.stashKeys do
-		n += 1
+	local look = root.CFrame.LookVector
+	local flat = Vector3.new(look.X, 0, look.Z)
+	local point = root.Position
+	if flat.Magnitude > 0.01 then
+		point += flat.Unit * DIG_REACH
 	end
-	return n
+	return point.X, point.Z
 end
 
-local function snapshot(st: PlayerState)
-	local stashList = {}
-	for key in st.stashKeys do
-		local stash = stashes[key]
-		if stash then
-			table.insert(stashList, {
-				cx = stash.cx,
-				cz = stash.cz,
-				chestId = stash.item.chestId,
-				buriedAt = stash.buriedAt,
-			})
+local function humanoidOf(userId: number): Humanoid?
+	local player = Players:GetPlayerByUserId(userId)
+	local character = player and player.Character
+	return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+---------------------------------------------------------------------------
+-- Лопата
+---------------------------------------------------------------------------
+
+local function giveShovel(player: Player)
+	local data = logic.players[player.UserId] and logic.players[player.UserId].data
+	if not data then
+		return
+	end
+	local character = player.Character
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	-- Убираем старую лопату, где бы она ни была.
+	for _, container in { character, backpack } do
+		if container then
+			for _, child in container:GetChildren() do
+				if child:IsA("Tool") and child.Name == "Shovel" then
+					child:Destroy()
+				end
+			end
 		end
 	end
-	return {
-		coins = st.coins,
-		shovel = st.shovel,
-		digPower = st.digPower,
-		hold = st.hold,
-		stashes = stashList,
-	}
-end
-
-local function syncState(player: Player)
-	local st = states[player]
-	if st then
-		Net.State:FireClient(player, snapshot(st))
+	if not backpack then
+		return
+	end
+	local tool = Shovel.build(data.Shovel)
+	tool.Parent = backpack
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.Health > 0 then
+		humanoid:EquipTool(tool)
 	end
 end
 
-local function findInHold(st: PlayerState, itemId: string): (number?, Item?)
-	for index, item in st.hold do
-		if item.id == itemId then
-			return index, item
+---------------------------------------------------------------------------
+-- Сундук над головой вора
+---------------------------------------------------------------------------
+
+local function dropCarry(thiefId: number)
+	local model = carryModels[thiefId]
+	if model then
+		model:Destroy()
+		carryModels[thiefId] = nil
+	end
+	local humanoid = humanoidOf(thiefId)
+	if humanoid then
+		humanoid.WalkSpeed = DEFAULT_WALK_SPEED
+	end
+	local player = Players:GetPlayerByUserId(thiefId)
+	local character = player and player.Character
+	local highlight = character and character:FindFirstChild("ThiefHighlight")
+	if highlight then
+		highlight:Destroy()
+	end
+end
+
+local function attachCarry(thiefId: number, item)
+	dropCarry(thiefId)
+	local player = Players:GetPlayerByUserId(thiefId)
+	local character = player and player.Character
+	local head = character and character:FindFirstChild("Head")
+	if not head or not head:IsA("BasePart") then
+		return
+	end
+	local model = ChestModels.build(item.Chest, item.Var, { anchored = false, scale = 0.8, effects = true })
+	model.Name = "CarriedChest"
+	model:PivotTo(head.CFrame * CFrame.new(0, head.Size.Y / 2 + 0.3, 0))
+	local body = model:FindFirstChild("Body") :: BasePart
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = head
+	weld.Part1 = body
+	weld.Parent = body
+	model.Parent = character
+	carryModels[thiefId] = model
+
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "ThiefHighlight"
+	highlight.FillColor = Color3.fromRGB(255, 60, 60)
+	highlight.FillTransparency = 0.7
+	highlight.OutlineColor = Color3.fromRGB(255, 90, 90)
+	highlight.Parent = character
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.WalkSpeed = DEFAULT_WALK_SPEED * Config.THIEF_SPEED_MULT
+	end
+end
+
+---------------------------------------------------------------------------
+-- Сундуки на виду при отливе
+---------------------------------------------------------------------------
+
+local function syncExposed()
+	local wanted = {}
+	for _, entry in logic:exposedList() do
+		wanted[entry.key] = entry
+	end
+	for key, model in exposedModels do
+		if not wanted[key] then
+			model:Destroy()
+			exposedModels[key] = nil
 		end
 	end
-	return nil, nil
+	for key, entry in wanted do
+		if not exposedModels[key] then
+			local model = ChestModels.build(entry.chest, entry.var, { anchored = true, effects = true })
+			local x, z = Grid.cellCenter(entry.cx, entry.cz, Config.CELL_SIZE)
+			model:PivotTo(
+				CFrame.new(x, Config.GROUND_Y - 0.8, z) * CFrame.Angles(math.rad(-12), rng:NextNumber() * 6, 0)
+			)
+			local body = model:FindFirstChild("Body") :: BasePart
+			local gui = Instance.new("BillboardGui")
+			gui.Size = UDim2.fromOffset(120, 28)
+			gui.StudsOffset = Vector3.new(0, 3, 0)
+			gui.AlwaysOnTop = true
+			gui.MaxDistance = 90
+			local text = Instance.new("TextLabel")
+			text.Size = UDim2.fromScale(1, 1)
+			text.BackgroundTransparency = 1
+			text.Text = "EXPOSED!"
+			text.Font = Enum.Font.FredokaOne
+			text.TextScaled = true
+			text.TextColor3 = Color3.fromRGB(120, 230, 255)
+			text.TextStrokeTransparency = 0.2
+			text.Parent = gui
+			gui.Parent = body
+			model.Parent = exposedFolder
+			exposedModels[key] = model
+		end
+	end
 end
 
-local function playerByUserId(userId: number): Player?
-	return Players:GetPlayerByUserId(userId)
-end
+---------------------------------------------------------------------------
+-- Доставка событий
+---------------------------------------------------------------------------
 
--- Яма раскрыта: постоит открытой, потом станет холмиком, потом исчезнет.
-local function openHole(cx: number, cz: number)
-	local t = now()
-	local cell: Cell = {
-		cx = cx,
-		cz = cz,
-		state = "open",
-		hp = 0,
-		resetAt = 0,
-		openUntil = t + Config.HOLE_OPEN_TIME,
-		moundUntil = t + Config.HOLE_OPEN_TIME + Config.MOUND_TIME,
-	}
-	cells[Grid.key(cx, cz)] = cell
-	Net.HoleUpdate:FireAllClients(cx, cz, "open", cell.openUntil, cell.moundUntil)
-end
-
--- Холмик: так выглядит и старая яма, и свежий тайник — отличить нельзя.
-local function makeMound(cx: number, cz: number)
-	local t = now()
-	local cell: Cell = {
-		cx = cx,
-		cz = cz,
-		state = "mound",
-		hp = Config.HOLE_HP,
-		resetAt = 0,
-		openUntil = 0,
-		moundUntil = t + Config.MOUND_TIME,
-	}
-	cells[Grid.key(cx, cz)] = cell
-	Net.HoleUpdate:FireAllClients(cx, cz, "mound", cell.moundUntil)
-end
-
--- Тревога владельцу, если чужой копает прямо по тайнику или рядом с ним.
-local function maybeAlarm(stash: Stash, digger: Player)
-	if stash.ownerId == digger.UserId then
+local function updateLeaderstats(player: Player)
+	local p = logic.players[player.UserId]
+	local stats = player:FindFirstChild("leaderstats")
+	if not p or not stats then
 		return
 	end
-	local t = now()
-	if t - stash.lastAlarm < Config.ALARM_COOLDOWN then
-		return
-	end
-	local owner = playerByUserId(stash.ownerId)
-	if not owner then
-		return
-	end
-	stash.lastAlarm = t
-	Net.Alarm:FireClient(owner, stash.cx, stash.cz, stash.item.chestId)
+	local coins = stats:FindFirstChild("Coins") :: IntValue
+	local stolen = stats:FindFirstChild("Stolen") :: IntValue
+	coins.Value = p.data.Coins
+	stolen.Value = p.data.Stats.Stolen
 end
 
--- Тайников на сервере немного (игроки x места), поэтому простой перебор.
--- При росте онлайна заменить на пространственный хэш.
-local function alarmNearby(digger: Player, x: number, z: number)
-	for _, stash in stashes do
-		if stash.ownerId ~= digger.UserId then
-			local sx, sz = Grid.cellCenter(stash.cx, stash.cz, Config.CELL_SIZE)
-			if Grid.distance(x, z, sx, sz) <= Config.ALARM_RADIUS then
-				maybeAlarm(stash, digger)
+-- Серверная реакция на некоторые события правил.
+local function react(event)
+	local args = event.args
+	if event.name == "ChaseStart" then
+		attachCarry(args[1], args[3])
+	elseif event.name == "ChaseEnd" then
+		dropCarry(args[1])
+	elseif event.name == "Bought" and args[1] == "shovel" or event.name == "Reborn" then
+		local player = Players:GetPlayerByUserId(event.to)
+		if player then
+			giveShovel(player)
+		end
+	end
+end
+
+local function deliver(event)
+	react(event)
+	local remote = Net[event.name]
+	if not remote then
+		warn("Нет сетевого события " .. tostring(event.name))
+		return
+	end
+	local to = event.to
+	if to == "all" then
+		remote:FireAllClients(table.unpack(event.args, 1, event.args.n))
+	elseif type(to) == "number" then
+		local player = Players:GetPlayerByUserId(to)
+		if player and initialized[player] then
+			remote:FireClient(player, table.unpack(event.args, 1, event.args.n))
+		elseif player then
+			pending[player] = pending[player] or {}
+			table.insert(pending[player], event)
+		end
+		if player and (event.name == "State" or event.name == "Coins") then
+			updateLeaderstats(player)
+		end
+	elseif type(to) == "table" and to.near then
+		local center = Vector3.new(to.near.x, Config.GROUND_Y, to.near.z)
+		for _, player in Players:GetPlayers() do
+			local root = rootOf(player)
+			if root and (root.Position - center).Magnitude <= to.near.r then
+				remote:FireClient(player, table.unpack(event.args, 1, event.args.n))
 			end
 		end
 	end
 end
 
-local function removeStash(stash: Stash)
-	stashes[stash.key] = nil
-	local owner = playerByUserId(stash.ownerId)
-	local ownerState = owner and states[owner]
-	if ownerState then
-		ownerState.stashKeys[stash.key] = nil
+local function flush()
+	for _, event in logic:drain() do
+		local ok, err = pcall(deliver, event)
+		if not ok then
+			warn("Ошибка при отправке " .. tostring(event.name) .. ": " .. tostring(err))
+		end
 	end
 end
 
--- Тайник докопан: владелец забирает своё, чужой — крадёт.
--- Весь перенос предмета идёт одним блоком без ожиданий, чтобы не было дублей.
-local function resolveStash(player: Player, st: PlayerState, stash: Stash)
-	local chest = chestById[stash.item.chestId]
+---------------------------------------------------------------------------
+-- Игроки
+---------------------------------------------------------------------------
 
-	if #st.hold >= Config.HOLD_SIZE then
-		stash.hp = 1 -- оставляем тайник на месте, нужен ещё один удар
-		toast(player, "Your hold is full. Sell or bury a chest first.")
+-- Клиент готов и данные загружены: отправляем всё, что ему нужно.
+local function tryInit(player: Player)
+	if initialized[player] or not ready[player] or not joined[player] then
 		return
 	end
-
-	local isOwner = stash.ownerId == player.UserId
-	local owner = playerByUserId(stash.ownerId)
-
-	removeStash(stash)
-	table.insert(st.hold, stash.item)
-	openHole(stash.cx, stash.cz)
-
-	if isOwner then
-		toast(player, "You dug up your " .. chest.name .. ".")
-		Net.ChestFound:FireClient(player, chest.id, false)
-	else
-		Net.ChestFound:FireClient(player, chest.id, true)
-		Net.RarityFlash:FireAllClients(stash.cx, stash.cz, chest.rarity)
-		local ownerName = if owner then owner.DisplayName else "someone"
-		Net.Toast:FireAllClients(player.DisplayName .. " stole " .. chest.name .. " from " .. ownerName .. "!")
-		if owner then
-			syncState(owner)
+	initialized[player] = true
+	Net.Holes:FireClient(player, logic:holesList())
+	for _, event in pending[player] or {} do
+		Net[event.name]:FireClient(player, table.unpack(event.args, 1, event.args.n))
+	end
+	pending[player] = nil
+	local p = logic.players[player.UserId]
+	if p then
+		logic:sync(p, now())
+	end
+	-- Идущие погони, чтобы новичок видел, кто вор.
+	for _, q in logic.players do
+		if q.carrying then
+			Net.ChaseStart:FireClient(player, q.uid, q.carrying.ownerId, q.carrying.item, q.carrying.untilT)
 		end
 	end
-	syncState(player)
+	flush()
 end
 
--- Обычная яма докопана: сундук или кучка монет.
-local function giveLoot(player: Player, st: PlayerState, cx: number, cz: number)
-	local wantsChest = Loot.shouldGiveChest(st.missStreak, rng:NextNumber(), Config.CHEST_CHANCE, Config.PITY_HOLES)
-
-	if wantsChest and #st.hold < Config.HOLD_SIZE then
-		st.missStreak = 0
-		local rarity = Loot.rollRarity(Config.RARITIES, rng:NextNumber())
-		local chest = Loot.pickChest(Config.CHESTS, Config.RARITIES, rarity.id, rng:NextNumber())
-		table.insert(st.hold, { id = HttpService:GenerateGUID(false), chestId = chest.id })
-		Net.ChestFound:FireClient(player, chest.id, false)
-		Net.RarityFlash:FireAllClients(cx, cz, chest.rarity)
-	else
-		if wantsChest then
-			toast(player, "Your hold is full. Sell or bury a chest first.")
-		else
-			st.missStreak += 1
+local function onCharacterAdded(player: Player, character: Model)
+	local humanoid = character:WaitForChild("Humanoid", 10) :: Humanoid?
+	if not humanoid then
+		return
+	end
+	humanoid.WalkSpeed = DEFAULT_WALK_SPEED
+	player:WaitForChild("Backpack", 10)
+	if joined[player] then
+		giveShovel(player)
+	end
+	-- Вор погиб или переродился — сундук возвращается владельцу.
+	humanoid.Died:Connect(function()
+		local p = logic.players[player.UserId]
+		if p and p.carrying then
+			logic:endChase(p, "left", now())
+			flush()
 		end
-		local coins = rng:NextInteger(Config.COIN_PILE_MIN, Config.COIN_PILE_MAX)
-		st.coins += coins
-		toast(player, "+" .. coins .. " coins")
-	end
-	syncState(player)
-end
-
-local function onDig(player: Player)
-	local st = states[player]
-	if not st or not takeToken(st) then
-		return
-	end
-	local t = now()
-	if t < st.busyUntil or t - st.lastSwing < Config.SWING_COOLDOWN - SWING_TOLERANCE then
-		return
-	end
-	local x, z = getCharacterXZ(player)
-	if not x or not z then
-		return
-	end
-	if not Grid.inRect(x, z, Config.DIG_AREA) then
-		toast(player, "You can only dig on the beach.")
-		return
-	end
-	st.lastSwing = t
-
-	local cx, cz = Grid.worldToCell(x, z, Config.CELL_SIZE)
-	local key = Grid.key(cx, cz)
-	local damage = Loot.digDamage(Config.SHOVELS[st.shovel].mult, st.digPower)
-
-	-- 1. В клетке чей-то тайник.
-	local stash = stashes[key]
-	if stash then
-		Net.Hit:FireAllClients(cx, cz)
-		maybeAlarm(stash, player)
-		stash.hp -= damage
-		if stash.hp <= 0 then
-			resolveStash(player, st, stash)
-		end
-		return
-	end
-
-	alarmNearby(player, x, z)
-
-	local cell = cells[key]
-
-	-- 2. Открытая яма: копать нечего.
-	if cell and cell.state == "open" then
-		return
-	end
-
-	Net.Hit:FireAllClients(cx, cz)
-
-	-- 3. Пустой холмик: тратит удары и ничего не даёт.
-	if cell and cell.state == "mound" then
-		cell.hp -= damage
-		if cell.hp <= 0 then
-			openHole(cx, cz)
-			toast(player, "Nothing here...")
-		end
-		return
-	end
-
-	-- 4. Свежий песок.
-	if not cell then
-		cell = {
-			cx = cx,
-			cz = cz,
-			state = "digging",
-			hp = Config.HOLE_HP,
-			resetAt = 0,
-			openUntil = 0,
-			moundUntil = 0,
-		}
-		cells[key] = cell
-	end
-	cell.hp -= damage
-	cell.resetAt = t + Config.DIGGING_RESET_TIME
-	if cell.hp > 0 then
-		Net.HoleUpdate:FireAllClients(cx, cz, "digging", cell.hp / Config.HOLE_HP)
-		return
-	end
-
-	openHole(cx, cz)
-	giveLoot(player, st, cx, cz)
-end
-
-local function onBury(player: Player, itemId: any)
-	local st = states[player]
-	if not st or not takeToken(st) then
-		return
-	end
-	if typeof(itemId) ~= "string" or #itemId > MAX_ITEM_ID_LENGTH then
-		return
-	end
-	local t = now()
-	if t < st.busyUntil then
-		return
-	end
-	local _, item = findInHold(st, itemId)
-	if not item then
-		return
-	end
-	if countStashes(st) >= Config.STASH_SLOTS then
-		toast(player, "All your stash slots are in use (" .. Config.STASH_SLOTS .. ").")
-		return
-	end
-	local x, z = getCharacterXZ(player)
-	if not x or not z then
-		return
-	end
-	if not Grid.inRect(x, z, Config.DIG_AREA) then
-		toast(player, "You can only bury chests on the beach.")
-		return
-	end
-
-	local cx, cz = Grid.worldToCell(x, z, Config.CELL_SIZE)
-	local key = Grid.key(cx, cz)
-	local chest = chestById[item.chestId]
-
-	-- Попытка закопать поверх чужого тайника выдаёт его существование.
-	-- Это сознательно оставлено как способ "нащупать" клад ценой 2 секунд
-	-- и тревоги владельцу; пересмотреть на плейтестах.
-	local existing = stashes[key]
-	if existing then
-		maybeAlarm(existing, player)
-		toast(player, "Something is already buried here!")
-		return
-	end
-
-	st.busyUntil = t + Config.BURY_TIME
-	Net.BuryStart:FireAllClients(player.UserId, cx, cz, chest.rarity, Config.BURY_TIME)
-
-	task.delay(Config.BURY_TIME, function()
-		-- За 2 секунды всё могло измениться: проверяем заново.
-		local current = states[player]
-		if current ~= st then
-			return
-		end
-		local index, stillThere = findInHold(st, itemId)
-		if not index or not stillThere then
-			return
-		end
-		local nx, nz = getCharacterXZ(player)
-		if not nx or not nz then
-			return
-		end
-		local centerX, centerZ = Grid.cellCenter(cx, cz, Config.CELL_SIZE)
-		if Grid.distance(nx, nz, centerX, centerZ) > Config.CELL_SIZE * 1.5 then
-			toast(player, "You moved away. Stand still while burying.")
-			return
-		end
-		if stashes[key] or countStashes(st) >= Config.STASH_SLOTS then
-			return
-		end
-
-		table.remove(st.hold, index)
-		stashes[key] = {
-			key = key,
-			cx = cx,
-			cz = cz,
-			ownerId = player.UserId,
-			item = stillThere,
-			buriedAt = now(),
-			hp = Config.HOLE_HP * Config.STASH_HP_MULT,
-			lastAlarm = 0,
-		}
-		st.stashKeys[key] = true
-		makeMound(cx, cz)
-		toast(player, chest.name .. " buried. It earns " .. chest.income .. " coins per second.")
-		syncState(player)
 	end)
 end
 
-local function onSell(player: Player, itemId: any)
-	local st = states[player]
-	if not st or not takeToken(st) then
-		return
-	end
-	if typeof(itemId) ~= "string" or #itemId > MAX_ITEM_ID_LENGTH then
-		return
-	end
-	if now() < st.busyUntil then
-		return
-	end
-	local x, z = getCharacterXZ(player)
-	if not x or not z then
-		return
-	end
-	if not Grid.inRect(x, z, Config.DOCK_AREA) then
-		toast(player, "Go to the dock to sell chests.")
-		return
-	end
-	local index, item = findInHold(st, itemId)
-	if not index or not item then
-		return
-	end
-	local chest = chestById[item.chestId]
-	local price = Loot.sellPrice(chest.income, Config.SELL_SECONDS)
-	table.remove(st.hold, index)
-	st.coins += price
-	toast(player, "Sold " .. chest.name .. " for " .. price .. " coins.")
-	syncState(player)
-end
-
-local function onBuyShovel(player: Player)
-	local st = states[player]
-	if not st or not takeToken(st) then
-		return
-	end
-	local x, z = getCharacterXZ(player)
-	if not x or not z then
-		return
-	end
-	if not Grid.inRect(x, z, Config.DOCK_AREA) then
-		toast(player, "Go to the dock to buy a shovel.")
-		return
-	end
-	local nextShovel = Config.SHOVELS[st.shovel + 1]
-	if not nextShovel then
-		toast(player, "You already have the best shovel.")
-		return
-	end
-	if st.coins < nextShovel.price then
-		toast(player, "Not enough coins: " .. nextShovel.name .. " costs " .. nextShovel.price .. ".")
-		return
-	end
-	st.coins -= nextShovel.price
-	st.shovel += 1
-	toast(player, "Bought " .. nextShovel.name .. "! Digging is x" .. nextShovel.mult .. " faster.")
-	syncState(player)
-end
-
--- Клиент загрузился: отдаём его состояние и уже существующие ямы.
-local function onReady(player: Player)
-	local st = states[player]
-	if not st or st.ready then
-		return
-	end
-	st.ready = true
-	syncState(player)
-	for _, cell in cells do
-		if cell.state == "digging" then
-			Net.HoleUpdate:FireClient(player, cell.cx, cell.cz, "digging", cell.hp / Config.HOLE_HP)
-		elseif cell.state == "open" then
-			Net.HoleUpdate:FireClient(player, cell.cx, cell.cz, "open", cell.openUntil, cell.moundUntil)
-		else
-			Net.HoleUpdate:FireClient(player, cell.cx, cell.cz, "mound", cell.moundUntil)
-		end
-	end
-end
-
 local function onPlayerAdded(player: Player)
-	local t = now()
-	states[player] = {
-		coins = 0,
-		shovel = 1,
-		digPower = 1,
-		hold = {},
-		stashKeys = {},
-		-- Первая яма нового игрока всегда даёт сундук.
-		missStreak = Config.PITY_HOLES - 1,
-		lastSwing = 0,
-		busyUntil = 0,
-		tokens = TOKEN_MAX,
-		tokenTime = t,
-		ready = false,
-	}
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+	local coins = Instance.new("IntValue")
+	coins.Name = "Coins"
+	coins.Parent = stats
+	local stolen = Instance.new("IntValue")
+	stolen.Name = "Stolen"
+	stolen.Parent = stats
+	stats.Parent = player
+
+	player.CharacterAdded:Connect(function(character)
+		onCharacterAdded(player, character)
+	end)
+
+	local data = DataService.load(player)
+	if not data or player.Parent ~= Players then
+		return
+	end
+	logic:join(player.UserId, player.DisplayName, data, now())
+	joined[player] = true
+	if player.Character then
+		task.spawn(onCharacterAdded, player, player.Character)
+	end
+	updateLeaderstats(player)
+	tryInit(player)
+	flush()
 end
 
--- Игрок вышел: его тайники исчезают с острова (в полной версии сундуки
--- возвращаются в сохранённый трюм, см. раздел плана об уходе владельца).
 local function onPlayerRemoving(player: Player)
-	local st = states[player]
-	if st then
-		for key in st.stashKeys do
-			stashes[key] = nil
-		end
+	if joined[player] then
+		logic:leave(player.UserId, now())
+		flush()
 	end
-	states[player] = nil
+	dropCarry(player.UserId)
+	joined[player] = nil
+	ready[player] = nil
+	initialized[player] = nil
+	pending[player] = nil
+	DataService.release(player)
 end
 
--- Раз в секунду: доход тайников и старение ям.
-local function everySecond()
-	local t = now()
+---------------------------------------------------------------------------
+-- Запросы клиентов
+---------------------------------------------------------------------------
 
-	local earned: { [Player]: boolean } = {}
-	for _, stash in stashes do
-		local owner = playerByUserId(stash.ownerId)
-		local st = owner and states[owner]
-		if owner and st then
-			local chest = chestById[stash.item.chestId]
-			local aging = Loot.agingMultiplier(t - stash.buriedAt, Config.AGING_FULL_TIME, Config.AGING_MAX_MULT)
-			st.coins += Loot.incomePerSecond(chest.income, aging)
-			earned[owner] = true
-		end
+local function withPosition(player: Player, fn: (number, number) -> ())
+	local x, z = positionOf(player.UserId)
+	if x and z then
+		fn(x, z)
 	end
-	for owner in earned do
-		Net.Coins:FireClient(owner, states[owner].coins)
-	end
-
-	for key, cell in cells do
-		if cell.state == "digging" and t >= cell.resetAt then
-			cells[key] = nil
-			Net.HoleUpdate:FireAllClients(cell.cx, cell.cz, "clear")
-		elseif cell.state == "open" and t >= cell.openUntil then
-			cell.state = "mound"
-			cell.hp = Config.HOLE_HP
-		elseif cell.state == "mound" and t >= cell.moundUntil then
-			cells[key] = nil
-		end
-	end
+	flush()
 end
+
+local function withDigPoint(player: Player, fn: (number, number) -> ())
+	local x, z = digPointOf(player)
+	if x and z then
+		fn(x, z)
+	end
+	flush()
+end
+
+local function connectRequests()
+	Net.Ready.OnServerEvent:Connect(function(player)
+		ready[player] = true
+		tryInit(player)
+	end)
+	Net.Dig.OnServerEvent:Connect(function(player)
+		withDigPoint(player, function(x, z)
+			logic:dig(player.UserId, x, z, now())
+		end)
+	end)
+	Net.Bury.OnServerEvent:Connect(function(player, itemId, withTrap)
+		withDigPoint(player, function(x, z)
+			logic:bury(player.UserId, itemId, withTrap, x, z, now())
+		end)
+	end)
+	Net.Decoy.OnServerEvent:Connect(function(player)
+		withDigPoint(player, function(x, z)
+			logic:buryDecoy(player.UserId, x, z, now())
+		end)
+	end)
+	Net.Sell.OnServerEvent:Connect(function(player, itemId)
+		withPosition(player, function(x, z)
+			logic:sell(player.UserId, itemId, x, z, now())
+		end)
+	end)
+	Net.SellJunk.OnServerEvent:Connect(function(player)
+		withPosition(player, function(x, z)
+			logic:sellJunk(player.UserId, x, z, now())
+		end)
+	end)
+	Net.Buy.OnServerEvent:Connect(function(player, what)
+		withPosition(player, function(x, z)
+			logic:buy(player.UserId, what, x, z, now())
+		end)
+	end)
+	Net.Rebirth.OnServerEvent:Connect(function(player)
+		logic:rebirth(player.UserId, now())
+		flush()
+	end)
+	Net.UseDetector.OnServerEvent:Connect(function(player)
+		withPosition(player, function(x, z)
+			logic:detect(player.UserId, x, z, now())
+		end)
+	end)
+end
+
+---------------------------------------------------------------------------
+-- Запуск
+---------------------------------------------------------------------------
 
 function GameServer.start()
 	Net = NetModule.setup()
 
-	Net.Ready.OnServerEvent:Connect(onReady)
-	Net.Dig.OnServerEvent:Connect(onDig)
-	Net.Bury.OnServerEvent:Connect(onBury)
-	Net.Sell.OnServerEvent:Connect(onSell)
-	Net.BuyShovel.OnServerEvent:Connect(onBuyShovel)
+	logic = Logic.new({
+		Config = Config,
+		Grid = Grid,
+		Loot = Loot,
+		Tide = Tide,
+		random = function()
+			return rng:NextNumber()
+		end,
+		newId = function()
+			return HttpService:GenerateGUID(false)
+		end,
+		position = positionOf,
+		unix = os.time,
+	})
+	GameServer.logic = logic
 
+	exposedFolder = Instance.new("Folder")
+	exposedFolder.Name = "ExposedChests"
+	exposedFolder.Parent = Workspace
+
+	connectRequests()
 	Players.PlayerAdded:Connect(onPlayerAdded)
 	Players.PlayerRemoving:Connect(onPlayerRemoving)
 	for _, player in Players:GetPlayers() do
-		onPlayerAdded(player)
+		task.spawn(onPlayerAdded, player)
 	end
 
-	task.spawn(function()
-		while true do
-			task.wait(1)
-			everySecond()
+	local acc = 0
+	RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		if acc < TICK_INTERVAL then
+			return
+		end
+		acc = 0
+		local ok, err = pcall(function()
+			logic:tick(now())
+			flush()
+			syncExposed()
+		end)
+		if not ok then
+			warn("Ошибка в такте игры: " .. tostring(err))
 		end
 	end)
 end

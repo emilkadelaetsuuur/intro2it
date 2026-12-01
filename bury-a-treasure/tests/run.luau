@@ -4,6 +4,7 @@
 local Config = require("../src/shared/Config")
 local Grid = require("../src/shared/Grid")
 local Loot = require("../src/shared/Loot")
+local Tide = require("../src/shared/Tide")
 
 local passed, failed = 0, 0
 
@@ -195,9 +196,43 @@ do
 	check("выдержка не растёт дальше", near(Loot.agingMultiplier(99999, 600, 2), 2))
 	check("отрицательное время не ломает", near(Loot.agingMultiplier(-5, 600, 2), 1))
 
-	check("доход без выдержки", Loot.incomePerSecond(25, 1) == 25)
-	check("доход с полной выдержкой", Loot.incomePerSecond(25, 2) == 50)
-	check("доход округляется", Loot.incomePerSecond(1, 1.5) == 2 and Loot.incomePerSecond(3, 1.1) == 3)
+	local C = Config
+	check(
+		"доход простого сундука",
+		Loot.itemIncome({ Id = "a", Chest = "PearlCase" }, C.CHESTS, C.VARIANTS, C.MUTATIONS) == 100
+	)
+	check(
+		"вариант умножает доход",
+		Loot.itemIncome({ Id = "a", Chest = "PearlCase", Var = "Crystal" }, C.CHESTS, C.VARIANTS, C.MUTATIONS) == 150
+	)
+	check(
+		"вариант и мутация перемножаются",
+		Loot.itemIncome(
+			{ Id = "a", Chest = "PearlCase", Var = "Prismatic", Mut = "Soaked" },
+			C.CHESTS,
+			C.VARIANTS,
+			C.MUTATIONS
+		) == 600
+	)
+	check(
+		"неизвестный сундук не приносит дохода",
+		Loot.itemIncome({ Id = "a", Chest = "Nope" }, C.CHESTS, C.VARIANTS, C.MUTATIONS) == 0
+	)
+	check(
+		"название с вариантом и мутацией",
+		Loot.displayName(
+			{ Id = "a", Chest = "RustyTin", Var = "Gilded", Mut = "Soaked" },
+			C.CHESTS,
+			C.VARIANTS,
+			C.MUTATIONS
+		) == "Tide-Soaked Gilded Rusty Tin"
+	)
+	check(
+		"перерождения: x1, x1.5, x2",
+		Loot.rebirthMultiplier(0, 0.5) == 1
+			and Loot.rebirthMultiplier(1, 0.5) == 1.5
+			and Loot.rebirthMultiplier(2, 0.5) == 2
+	)
 
 	check("цена продажи", Loot.sellPrice(10, Config.SELL_SECONDS) == 300)
 	check("урон удара", Loot.digDamage(4, 3) == 12)
@@ -209,6 +244,90 @@ do
 	check("стартовая лопата: 3 удара на яму", hits(1) == 3)
 	check("железная лопата: 2 удара на яму", hits(2) == 2)
 	check("якорная лопата: 1 удар на яму", hits(3) == 1)
+end
+
+-- Варианты ---------------------------------------------------------------
+
+do
+	check("r = 0: самый редкий вариант", Loot.rollVariant(Config.VARIANTS, 0).id == "Prismatic")
+	check("r = 0.003: хрустальный", Loot.rollVariant(Config.VARIANTS, 0.003).id == "Crystal")
+	check("r = 0.02: позолоченный", Loot.rollVariant(Config.VARIANTS, 0.02).id == "Gilded")
+	check("r = 0.5: без варианта", Loot.rollVariant(Config.VARIANTS, 0.5) == nil)
+	local total = 0
+	for _, variant in Config.VARIANTS do
+		total += variant.chance
+	end
+	check("варианты выпадают реже чем в 10% находок", total < 0.1)
+end
+
+-- Отлив -------------------------------------------------------------------
+
+do
+	local C = Config
+	local base = C.TIDE_CYCLE * 500
+	local calm = Tide.state(base + 1, C)
+	check("начало цикла: спокойно", calm.phase == "calm")
+	check(
+		"спокойная фаза кончается к предупреждению",
+		calm.phaseEndsAt == base + C.TIDE_CYCLE - C.TIDE_LOW - C.TIDE_WARNING
+	)
+	local warning = Tide.state(base + C.TIDE_CYCLE - C.TIDE_LOW - 1, C)
+	check("перед отливом предупреждение", warning.phase == "warning")
+	local low = Tide.state(base + C.TIDE_CYCLE - 1, C)
+	check("в конце цикла отлив", low.phase == "low" and low.phaseEndsAt == base + C.TIDE_CYCLE)
+	check("сектор один на весь цикл", calm.sector == low.sector)
+	check(
+		"следующий цикл — следующий сектор",
+		Tide.state(base + C.TIDE_CYCLE + 1, C).sector == (calm.sector % 4) + 1
+	)
+	check(
+		"сектора по четвертям",
+		Tide.sectorOf(10, -10) == 1
+			and Tide.sectorOf(10, 10) == 2
+			and Tide.sectorOf(-10, 10) == 3
+			and Tide.sectorOf(-10, -10) == 4
+	)
+	check("названий секторов четыре", #C.TIDE_SECTOR_NAMES == 4)
+	check(
+		"цикл длиннее отлива и предупреждения",
+		C.TIDE_CYCLE > C.TIDE_LOW + C.TIDE_WARNING
+	)
+end
+
+-- Прочие таблицы ------------------------------------------------------------
+
+do
+	local C = Config
+	local ok = true
+	for i = 2, #C.REBIRTHS do
+		if C.REBIRTHS[i].cost <= C.REBIRTHS[i - 1].cost then
+			ok = false
+		end
+	end
+	check("перерождения дорожают", ok)
+	local known = {}
+	for _, chest in C.CHESTS do
+		known[chest.look.shape] = true
+	end
+	for shape in known do
+		check(
+			"форма сундука известна: " .. shape,
+			shape == "box" or shape == "barrel" or shape == "ball" or shape == "shell" or shape == "bottle"
+		)
+	end
+	check("причал вне пляжа и на острове", C.DOCK_AREA.maxZ < C.DIG_AREA.minZ)
+	check(
+		"углы пляжа на острове",
+		math.sqrt(C.DIG_AREA.maxX ^ 2 + C.DIG_AREA.maxZ ^ 2) < C.ISLAND_RADIUS
+	)
+	check(
+		"точка появления на причале",
+		Grid.inRect(C.SPAWN_POSITION.x, C.SPAWN_POSITION.z, C.DOCK_AREA)
+	)
+	check("лавка на причале", Grid.inRect(C.SHOP_POSITION.x, C.SHOP_POSITION.z, C.DOCK_AREA))
+	for name, id in C.SOUNDS do
+		check("звук " .. name .. " задан", type(id) == "string" and #id > 0)
+	end
 end
 
 print(string.format("%d passed, %d failed", passed, failed))

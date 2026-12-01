@@ -1,5 +1,6 @@
--- Собирает серую коробку острова в файл assets/Island.rbxmx, чтобы остров
--- был виден в редакторе Studio, а не только после нажатия Play.
+-- Собирает декорации острова (причал, лавку, пальмы, черновые песок и воду) в файл
+-- assets/Island.rbxmx, чтобы остров был виден в редакторе Studio ещё до запуска.
+-- Настоящий песок из ландшафта насыпается при запуске игры (World.buildTerrain).
 -- Запуск из папки bury-a-treasure:  lune run scripts/build_island
 --
 -- Остров строится тем же кодом src/server/World.luau, что и в игре, поэтому
@@ -40,6 +41,7 @@ local World = luau.load(fs.readFile("src/server/World.luau"), {
 		CFrame = roblox.CFrame,
 		Color3 = roblox.Color3,
 		UDim2 = roblox.UDim2,
+		Region3 = roblox.Region3,
 		require = function(target)
 			if target.Name == "Config" then
 				return Config
@@ -49,7 +51,7 @@ local World = luau.load(fs.readFile("src/server/World.luau"), {
 	},
 })()
 
-World.build()
+World.buildDecor()
 
 local island = Workspace:FindFirstChild("Island")
 if not island then

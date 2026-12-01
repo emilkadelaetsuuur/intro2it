@@ -1,0 +1,6 @@
+# Собранные файлы места и служебные файлы инструментов
+*.rbxl
+*.rbxlx
+*.rbxl.lock
+*.rbxlx.lock
+sourcemap.json
